@@ -40,6 +40,7 @@ pub mod clone;
 pub mod creds;
 pub mod ctx;
 pub mod epoll;
+pub mod eventfd;
 pub mod exec;
 pub mod exit;
 pub mod fd_table;

@@ -77,6 +77,7 @@ use crate::{
             sys_setresgid, sys_setresuid, sys_setreuid, sys_setsid, sys_setuid,
         },
         epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait},
+        eventfd::sys_eventfd,
         exec::sys_execve,
         exit::{sys_exit, sys_exit_group},
         fd_table::{
@@ -104,8 +105,10 @@ use crate::{
             wait::{sys_wait4, sys_waitid},
         },
         threading::{
-            futex::futex2::{sys_futex_requeue, sys_futex_wait, sys_futex_waitv, sys_futex_wake},
-            futex::sys_futex,
+            futex::{
+                futex2::{sys_futex_requeue, sys_futex_wait, sys_futex_waitv, sys_futex_wake},
+                sys_futex,
+            },
             sys_set_robust_list, sys_set_tid_address,
         },
     },
@@ -257,6 +260,7 @@ pub async fn handle_syscall(mut ctx: ProcessCtx) {
         0xf => sys_lremovexattr(&ctx, TUA::from_value(arg1 as _), TUA::from_value(arg2 as _)).await,
         0x10 => sys_fremovexattr(&ctx, arg1.into(), TUA::from_value(arg2 as _)).await,
         0x11 => sys_getcwd(&ctx, TUA::from_value(arg1 as _), arg2 as _).await,
+        0x13 => sys_eventfd(&ctx, arg1 as _, arg2 as _).await,
         0x17 => sys_dup(&ctx, arg1.into()),
         0x18 => sys_dup3(&ctx, arg1.into(), arg2.into(), arg3 as _),
         0x19 => sys_fcntl(&ctx, arg1.into(), arg2 as _, arg3 as _).await,

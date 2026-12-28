@@ -167,4 +167,8 @@ pub trait FileOps: Send + Sync {
     fn as_inotify(&self) -> Option<&crate::process::inotify::Inotify> {
         None
     }
+
+    fn as_eventfd(&self) -> Option<&crate::process::eventfd::EventFd> {
+        None
+    }
 }

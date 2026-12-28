@@ -7,6 +7,7 @@ use std::{
 
 mod blocked_read;
 mod epoll;
+mod eventfd;
 #[cfg(target_arch = "aarch64")]
 mod fpsimd;
 mod fs;
