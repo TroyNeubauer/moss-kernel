@@ -2,16 +2,17 @@ use crate::fs::fops::FileOps;
 use crate::fs::open_file::{FileCtx, OpenFile};
 use crate::memory::uaccess::{copy_from_user, copy_to_user};
 use crate::process::fd_table::FdFlags;
+use crate::process::thread_group::signal::Interruptable;
 use crate::sched::syscall_ctx::ProcessCtx;
+use crate::sync::CondVar;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
 use libkernel::error::{KernelError, Result};
 use libkernel::fs::OpenFlags;
 use libkernel::memory::address::UA;
-use libkernel::sync::waker_set::WakerSet;
+use libkernel::sync::condvar::WakeupType;
 
 const EVENTFD_MAX_VALUE: u64 = 0xFFFFFFFFFFFFFFFE;
 
@@ -24,90 +25,91 @@ bitflags::bitflags! {
     }
 }
 
+#[derive(Clone)]
 pub struct EventFd {
-    value: AtomicU64,
-    read_waiters: WakerSet,
-    write_waiters: WakerSet,
+    value: CondVar<u64>,
+    is_semaphore: bool,
 }
 
 impl EventFd {
-    fn new(initval: u32) -> Self {
+    fn new(initval: u32, flags: EventfdFlags) -> Self {
+        let is_semaphore = flags.contains(EventfdFlags::EFD_SEMAPHORE);
         Self {
-            value: AtomicU64::new(initval as u64),
-            read_waiters: WakerSet::new(),
-            write_waiters: WakerSet::new(),
+            value: CondVar::new(initval as u64),
+            is_semaphore,
         }
     }
 
     async fn read_impl(&self, buf: UA, count: usize, nonblock: bool) -> Result<usize> {
-        if count < size_of_val(&self.value) {
+        if count < size_of::<u64>() {
             return Err(KernelError::InvalidValue);
         }
 
-        let mut value = self.value.load(Ordering::Acquire);
-        loop {
-            if value == 0 {
-                if nonblock {
-                    return Err(KernelError::TryAgain);
+        let value = self
+            .value
+            .wait_or_update(move |v| {
+                if *v == 0 {
+                    if nonblock {
+                        return Some((Err(KernelError::TryAgain), WakeupType::None));
+                    } else {
+                        return None;
+                    }
                 }
-                // Need &mut here, maybe we just use Condvar...
-                // self.read_waiters.register(waker)
-                todo!();
-            }
 
-            // TODO; implement semaphore mode
-            let new_value = 0;
-            match self.value.compare_exchange_weak(
-                value,
-                new_value,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Err(new_value) => {
-                    value = new_value;
-                    continue;
-                }
-                Ok(v) => {
-                    log::info!("Took value {v} from eventfd");
-                    copy_to_user(buf.cast::<u64>(), v).await?;
-                    return Ok(8);
-                }
-            }
-        }
+                let ret = if self.is_semaphore {
+                    *v -= 1;
+                    1
+                } else {
+                    core::mem::replace(v, 0)
+                };
+                let wake_type = if Self::is_writable(*v) {
+                    WakeupType::All
+                } else {
+                    WakeupType::None
+                };
+                Some((Ok(ret), wake_type))
+            })
+            .interruptable()
+            .await
+            .flatten()?;
+
+        copy_to_user(buf.cast::<u64>(), value).await?;
+        Ok(8)
     }
 
     async fn write_impl(&self, buf: UA, count: usize, nonblock: bool) -> Result<usize> {
-        if count < size_of_val(&self.value) {
+        if count < size_of::<u64>() {
             return Err(KernelError::InvalidValue);
         }
 
         let to_add: u64 = copy_from_user(buf.cast()).await?;
-        let mut value = self.value.load(Ordering::Acquire);
-        loop {
-            let Some(result) = Self::compute_new(value, to_add) else {
-                if nonblock {
-                    return Err(KernelError::TryAgain);
-                } else {
-                    panic!("Blocking not implemented yet");
-                }
-            };
 
-            match self.value.compare_exchange_weak(
-                value,
-                result,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Err(new_value) => {
-                    value = new_value;
-                    continue;
-                }
-                Ok(_) => {
-                    log::info!("Wrote {to_add} to eventfd. New value: {result}");
-                    return Ok(8);
-                }
-            }
+        if to_add > EVENTFD_MAX_VALUE {
+            return Err(KernelError::InvalidValue);
         }
+
+        self.value
+            .wait_or_update(|v| {
+                let Some(result) = Self::compute_new(*v, to_add) else {
+                    if nonblock {
+                        return Some((Err(KernelError::TryAgain), WakeupType::None));
+                    } else {
+                        return None;
+                    }
+                };
+                *v = result;
+                let wake_type = if Self::is_readable(result) {
+                    WakeupType::All
+                } else {
+                    WakeupType::None
+                };
+                Some((Ok(()), wake_type))
+            })
+            .interruptable()
+            .await
+            .flatten()?;
+
+        Ok(8)
     }
 
     fn compute_new(value: u64, to_add: u64) -> Option<u64> {
@@ -115,17 +117,29 @@ impl EventFd {
             .checked_add(to_add)
             .filter(|v| *v <= EVENTFD_MAX_VALUE)
     }
+
+    fn is_writable(value: u64) -> bool {
+        value < EVENTFD_MAX_VALUE
+    }
+
+    fn is_readable(value: u64) -> bool {
+        value != 0
+    }
 }
 
 #[async_trait::async_trait]
 impl FileOps for EventFd {
+    fn anonymous_name(&self) -> Option<&'static str> {
+        Some("anon_inode:[eventfd]")
+    }
+
     async fn read(&self, ctx: &mut FileCtx, buf: UA, count: usize) -> Result<usize> {
         self.read_impl(buf, count, ctx.flags().contains(OpenFlags::O_NONBLOCK))
             .await
     }
 
-    async fn readat(&self, buf: UA, count: usize, _offset: u64) -> Result<usize> {
-        self.read_impl(buf, count, false).await
+    async fn readat(&self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::SeekPipe)
     }
 
     async fn write(&self, ctx: &mut FileCtx, buf: UA, count: usize) -> Result<usize> {
@@ -133,18 +147,48 @@ impl FileOps for EventFd {
             .await
     }
 
-    async fn writeat(&self, buf: UA, count: usize, _offset: u64) -> Result<usize> {
-        self.write_impl(buf, count, false).await
+    async fn writeat(&self, _buf: UA, _count: usize, _offset: u64) -> Result<usize> {
+        Err(KernelError::SeekPipe)
     }
 
     fn poll_read_ready(&self) -> Pin<Box<dyn Future<Output = Result<()>> + 'static + Send>> {
-        todo!()
+        let eventfd = self.clone();
+
+        Box::pin(async move {
+            eventfd
+                .value
+                .wait_until(|v| {
+                    if Self::is_readable(*v) {
+                        Some(())
+                    } else {
+                        None
+                    }
+                })
+                .await;
+            Ok(())
+        })
     }
 
-    // TODO: poll write ready
+    fn poll_write_ready(&self) -> Pin<Box<dyn Future<Output = Result<()>> + 'static + Send>> {
+        let eventfd = self.clone();
 
-    fn as_eventfd(&self) -> Option<&EventFd> {
-        Some(self)
+        Box::pin(async move {
+            eventfd
+                .value
+                .wait_until(|v| {
+                    if Self::is_writable(*v) {
+                        Some(())
+                    } else {
+                        None
+                    }
+                })
+                .await;
+            Ok(())
+        })
+    }
+
+    fn has_cursor(&self) -> bool {
+        false
     }
 }
 
@@ -162,8 +206,8 @@ pub async fn sys_eventfd(ctx: &ProcessCtx, initval: u32, flags: u32) -> Result<u
         FdFlags::empty()
     };
 
-    let signalfd = EventFd::new(initval);
-    let file = Arc::new(OpenFile::new(Box::new(signalfd), file_flags));
+    let eventfd = EventFd::new(initval, flags);
+    let file = Arc::new(OpenFile::new(Box::new(eventfd), file_flags));
     let fd = ctx
         .shared()
         .fd_table

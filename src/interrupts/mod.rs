@@ -129,7 +129,7 @@ impl InterruptManager {
 
         self.controller.lock_save_irq().enable_interrupt(config);
 
-        log::debug!(
+        debug!(
             "Device {} claimed interrupt: {:?}",
             driver.name(),
             config.descriptor,

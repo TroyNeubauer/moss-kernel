@@ -10,7 +10,10 @@ use core::{
     task::Poll,
 };
 use ksigaction::{KSignalAction, UserspaceSigAction};
-use libkernel::memory::{address::UA, region::UserMemoryRegion};
+use libkernel::{
+    error::KernelError,
+    memory::{address::UA, region::UserMemoryRegion},
+};
 
 pub mod kill;
 pub mod ksigaction;
@@ -379,4 +382,19 @@ pub enum InterruptResult<T> {
     Interrupted,
     /// The underlying future completed without interruption.
     Uninterrupted(T),
+}
+
+impl<T> InterruptResult<Result<T, KernelError>> {
+    pub fn flatten(self) -> Result<T, KernelError> {
+        self.into()
+    }
+}
+
+impl<T> From<InterruptResult<Result<T, KernelError>>> for Result<T, KernelError> {
+    fn from(value: InterruptResult<Result<T, KernelError>>) -> Self {
+        match value {
+            InterruptResult::Interrupted => Err(KernelError::Interrupted),
+            InterruptResult::Uninterrupted(r) => r,
+        }
+    }
 }

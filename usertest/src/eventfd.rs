@@ -1,7 +1,7 @@
 //! Ordered by implementation effort, easiest first.
 
 use crate::register_test;
-use libc::{EAGAIN, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EINVAL};
+use libc::{EAGAIN, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EINVAL, POLLIN, POLLOUT};
 use std::{io, thread, time::Duration};
 
 fn check(ret: isize) -> Result<isize, i32> {
@@ -120,7 +120,7 @@ fn test_eventfd_each_write_wakes_one_reader() {
     assert_eq!(values, [5, 6]);
 }
 
-// register_test!(test_eventfd_each_write_wakes_one_reader);
+register_test!(test_eventfd_each_write_wakes_one_reader);
 
 fn test_eventfd_write_blocks_until_read() {
     let max = u64::MAX - 1;
@@ -132,21 +132,34 @@ fn test_eventfd_write_blocks_until_read() {
     assert_eq!(read(fd), Ok(3));
 }
 
-// register_test!(test_eventfd_write_blocks_until_read);
+register_test!(test_eventfd_write_blocks_until_read);
 
-fn test_eventfd_wakes_epoll() {
-    let fd = eventfd(0, 0);
-    let mut event = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
-        u64: 0,
+fn poll(fd: i32, events: i16, timeout: i32) -> i16 {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
     };
-    let epfd = unsafe { libc::epoll_create1(0) };
-    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut event) };
-    assert_eq!(rc, 0);
-
-    let waiter_thread = spawn_blocked(move || unsafe { libc::epoll_wait(epfd, &mut event, 1, -1) });
-    write(fd, 1).unwrap();
-    assert_eq!(waiter_thread.join().unwrap(), 1);
+    check(unsafe { libc::poll(&mut pollfd, 1, timeout) } as isize).unwrap();
+    pollfd.revents
 }
 
-// register_test!(test_eventfd_wakes_epoll);
+fn test_eventfd_poll() {
+    let fd = eventfd(0, 0);
+    assert_eq!(poll(fd, POLLIN | POLLOUT, 0), POLLOUT);
+    write(fd, 1).unwrap();
+    assert_eq!(poll(fd, POLLIN | POLLOUT, 0), POLLIN | POLLOUT);
+    write(fd, u64::MAX - 2).unwrap();
+    assert_eq!(poll(fd, POLLIN | POLLOUT, 0), POLLIN);
+}
+
+register_test!(test_eventfd_poll);
+
+fn test_eventfd_write_wakes_poll() {
+    let fd = eventfd(0, 0);
+    let poll_thread = spawn_blocked(move || poll(fd, POLLIN, -1));
+    write(fd, 1).unwrap();
+    assert_eq!(poll_thread.join().unwrap(), POLLIN);
+}
+
+register_test!(test_eventfd_write_wakes_poll);

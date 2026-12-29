@@ -27,6 +27,16 @@ impl<S> CondVarInner<S> {
             wakers: WakerSet::new(),
         }
     }
+
+    fn do_wake(&mut self, wakeup_type: WakeupType) {
+        match wakeup_type {
+            WakeupType::None => (),
+            WakeupType::One => {
+                self.wakers.wake_one();
+            }
+            WakeupType::All => self.wakers.wake_all(),
+        }
+    }
 }
 
 /// A condvar for managing asynchronous tasks that need to sleep while sharing
@@ -54,13 +64,8 @@ impl<S, C: CpuOps> CondVar<S, C> {
     pub fn update(&self, updater: impl FnOnce(&mut S) -> WakeupType) {
         let mut inner = self.inner.lock_save_irq();
 
-        match updater(&mut inner.state) {
-            WakeupType::None => (),
-            WakeupType::One => {
-                inner.wakers.wake_one();
-            }
-            WakeupType::All => inner.wakers.wake_all(),
-        }
+        let wakeup_type = updater(&mut inner.state);
+        inner.do_wake(wakeup_type);
     }
 
     /// Creates a future that waits on the queue until a condition on the
@@ -75,10 +80,29 @@ impl<S, C: CpuOps> CondVar<S, C> {
     where
         F: Fn(&mut S) -> Option<T>,
     {
+        self.wait_or_update(move |inner| predicate(inner).map(|r| (r, WakeupType::None)))
+    }
+
+    /// Creates a future that waits on the queue until a condition on the
+    /// internal state is met, returning a value `T` and performing the desired wake action.
+    ///
+    /// # Arguments
+    /// * `predicate`: A closure that checks the condition in the underlying
+    ///   state. It should return `None` to continue waiting, or `Some((T, wake))` to
+    ///   stop waiting, perform the `wake` action, and yield T to the caller.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub fn wait_or_update<T, F>(&self, predicate: F) -> impl Future<Output = T> + use<T, S, C, F>
+    where
+        F: Fn(&mut S) -> Option<(T, WakeupType)>,
+    {
         super::waker_set::wait_until(
             self.inner.clone(),
             |inner| &mut inner.wakers,
-            move |inner| predicate(&mut inner.state),
+            move |inner| {
+                let (res, wakeup_type) = predicate(&mut inner.state)?;
+                inner.do_wake(wakeup_type);
+                Some(res)
+            },
         )
     }
 }
