@@ -1,5 +1,9 @@
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
-use core::{future::poll_fn, pin::pin, task::Poll};
+use core::{
+    future::poll_fn,
+    pin::{Pin, pin},
+    task::{Context, Poll, Waker},
+};
 use libkernel::{
     error::{FsError, KernelError, Result},
     fs::OpenFlags,
@@ -32,8 +36,53 @@ pub trait EpollOps: Send + Sync {
     fn get_epoll(&mut self) -> &mut Epoll;
 }
 
+struct Watch {
+    event: EpollEvent,
+    file: Arc<OpenFile>,
+    interest: PollFlags,
+}
+
+impl Watch {
+    /// Fails if `file` can't be polled at all.
+    fn new(event: EpollEvent, file: Arc<OpenFile>) -> Result<Self> {
+        let mut supported = PollFlags::empty();
+        for flag in [PollFlags::POLLIN, PollFlags::POLLOUT] {
+            if can_poll(&file, flag) {
+                supported.insert(flag);
+            }
+        }
+        if supported.is_empty() {
+            return Err(KernelError::NotPermitted);
+        }
+
+        Ok(Self {
+            event,
+            file,
+            interest: supported & PollFlags::from_bits_truncate(event.events as _),
+        })
+    }
+}
+
+/// Poll the file with the given flags,
+/// returning true if polling in that direction is supported
+fn can_poll(file: &Arc<OpenFile>, flag: PollFlags) -> bool {
+    let mut fut = poll_file(file.clone(), flag);
+    let mut cx = Context::from_waker(Waker::noop());
+    !matches!(
+        fut.as_mut().poll(&mut cx),
+        Poll::Ready(Err(KernelError::NotSupported))
+    )
+}
+
+type PollFuture = Pin<Box<dyn Future<Output = Result<PollFlags>> + Send>>;
+
+/// Creates a future from OpenFile::poll which also owns the file
+fn poll_file(file: Arc<OpenFile>, flags: PollFlags) -> PollFuture {
+    Box::pin(async move { file.poll(flags).await.await })
+}
+
 pub struct Epoll {
-    watches: Mutex<BTreeMap<Fd, (EpollEvent, Arc<OpenFile>)>>,
+    watches: Mutex<BTreeMap<Fd, Watch>>,
 }
 
 impl Default for Epoll {
@@ -130,14 +179,14 @@ pub async fn sys_epoll_ctl(
                 return Err(FsError::AlreadyExists.into());
             }
             let event = copy_from_user(event_ptr).await?;
-            watches.insert(fd, (event, target_file.clone()));
+            watches.insert(fd, Watch::new(event, target_file)?);
         }
         EPOLL_CTL_MOD => {
             if !watches.contains_key(&fd) {
                 return Err(FsError::NotFound.into());
             }
             let event = copy_from_user(event_ptr).await?;
-            watches.insert(fd, (event, target_file.clone()));
+            watches.insert(fd, Watch::new(event, target_file)?);
         }
         EPOLL_CTL_DEL => {
             if watches.remove(&fd).is_none() {
@@ -148,6 +197,14 @@ pub async fn sys_epoll_ctl(
     }
 
     Ok(0)
+}
+
+/// A watched file that a call to `epoll_pwait` is waiting on.
+struct PendingWatch {
+    event: EpollEvent,
+    /// Kept between polls, since dropping it removes its waker.
+    /// `None` once finished
+    future: Option<PollFuture>,
 }
 
 pub async fn sys_epoll_pwait(
@@ -195,16 +252,18 @@ pub async fn sys_epoll_pwait(
     // we map over them and create polling futures.
 
     // TODO: Real implementation should perhaps be more efficient, but this works for now.
-    let mut fds_and_events = {
+    let mut pending = {
         let mut lock = epoll_file.lock().await;
         let ops = &mut lock.0;
         let epoll = ops.as_epoll().ok_or(KernelError::InvalidValue)?.get_epoll();
         let watches = epoll.watches.lock().await;
 
         let mut list = Vec::new();
-        for (watch_fd, (event, file)) in watches.iter() {
-            let poll_flags = PollFlags::from_bits_truncate(event.events as _);
-            list.push((*watch_fd, *event, file.clone(), poll_flags));
+        for watch in watches.values() {
+            list.push(PendingWatch {
+                event: watch.event,
+                future: Some(poll_file(watch.file.clone(), watch.interest)),
+            });
         }
         list
     };
@@ -212,33 +271,28 @@ pub async fn sys_epoll_pwait(
     loop {
         // Evaluate all poll_futs for current events.
         let mut ready_events: Vec<EpollEvent> = Vec::new();
-        let mut fds_to_poll = Vec::new();
-
-        for (watch_fd, event, file, poll_flags) in fds_and_events.iter_mut() {
-            fds_to_poll.push((*watch_fd, *event, file.clone(), *poll_flags));
-        }
 
         // Wait a bit, or complete if timeout expires
         let mut events_ready = false;
         let yielded = poll_fn(|cx| {
             let mut ready = false;
-            for (_watch_fd, event, file, poll_flags) in fds_to_poll.iter_mut() {
-                let poll_fut = file.poll(*poll_flags);
-                let mut pin_fut = pin!(poll_fut);
-                // First poll: get the inner future
-                if let Poll::Ready(inner_fut) = pin_fut.as_mut().poll(cx) {
-                    let mut inner_pin = pin!(inner_fut);
-                    // Second poll: actually poll the file readiness future with the context
-                    if let Poll::Ready(Ok(revents)) = inner_pin.as_mut().poll(cx)
-                        && (revents.intersects(*poll_flags) || !revents.is_empty())
-                    {
-                        let mut out_event = *event;
-                        out_event.events = revents.bits() as u32;
-                        ready_events.push(out_event);
-                        ready = true;
-                        if ready_events.len() == maxevents as usize {
-                            break;
-                        }
+            for watch in pending.iter_mut() {
+                let Some(fut) = &mut watch.future else {
+                    continue;
+                };
+                let Poll::Ready(result) = fut.as_mut().poll(cx) else {
+                    continue;
+                };
+                watch.future = None;
+
+                let revents = result.unwrap_or(PollFlags::POLLERR);
+                if !revents.is_empty() {
+                    let mut out_event = watch.event;
+                    out_event.events = revents.bits() as u32;
+                    ready_events.push(out_event);
+                    ready = true;
+                    if ready_events.len() == maxevents as usize {
+                        break;
                     }
                 }
             }
